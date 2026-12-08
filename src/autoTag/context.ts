@@ -74,8 +74,8 @@ function cleanScanText(mes: string): string {
 
 /* ============ 世界书 ============ */
 
-/** 把去空后的分段去重、join。世界书激活各来源统一收口于此(与柏宝书一致)。 */
-function joinWorldInfoChunks(chunks: string[]): string {
+/** 把去空后的分段去重，返回独立条目数组。世界书激活各来源统一收口于此(与柏宝书一致)。 */
+function dedupeWorldInfoChunks(chunks: string[]): string[] {
   const seen = new Set<string>();
   const out: string[] = [];
   for (const c of chunks) {
@@ -85,7 +85,7 @@ function joinWorldInfoChunks(chunks: string[]): string {
       out.push(t);
     }
   }
-  return out.join('\n\n').trim();
+  return out;
 }
 
 /**
@@ -141,14 +141,14 @@ async function renderWorldInfoContent(
  * 仅当 checkWorldInfo 取不到时使用——拿不到条目对象,无法逐条渲染,但至少请求照常带世界书,不崩。
  * 蓝灯/相关条目可能落在 before、after、depth(@深度)、作者注 任一位置,全部提取。
  */
-async function fetchWorldInfoViaPrompt(
+async function fetchWorldInfoViaPromptChunks(
   scanText: string[],
   refFloor: number | undefined,
-): Promise<string> {
+): Promise<string[]> {
   const fn = getContext()?.getWorldInfoPrompt;
-  if (typeof fn !== 'function') return '';
+  if (typeof fn !== 'function') return [];
   const res = await fn(scanText, HUGE_WI_CONTEXT, true);
-  if (!res) return '';
+  if (!res) return [];
   const chunks: string[] = [];
   if (typeof res.worldInfoBefore === 'string') chunks.push(res.worldInfoBefore);
   if (typeof res.worldInfoAfter === 'string') chunks.push(res.worldInfoAfter);
@@ -159,33 +159,30 @@ async function fetchWorldInfoViaPrompt(
   for (const e of res.anAfter ?? []) if (typeof e === 'string') chunks.push(e);
   // 逐块渲染(展宏 + EJS);此路径拿不到条目对象,EJS 仅带当前状态上下文(无 world_info),但仍按 refFloor 取变量
   const rendered = await Promise.all(chunks.map(c => renderWorldInfoContent(c, undefined, refFloor)));
-  return joinWorldInfoChunks(rendered);
+  return dedupeWorldInfoChunks(rendered);
 }
 
 /**
- * 按本轮待扫描文本激活世界书条目(关键词触发 + constant 蓝灯),返回设定文本。
- * 优先走 checkWorldInfo:返回**条目对象**,可逐条渲染成品(展宏 + EJS),
- * 并据此按「整本排除」+「条目名规则」(共享存储名单,与柏宝书同口径)过滤掉不需要的条目。
- * checkWorldInfo 取不到(旧版/路径变动)→ 降级到 getWorldInfoPrompt(不过滤,但至少带书,不崩)。
- * 无激活条目 / 角色卡无世界书 / 出错 → 返回空串(不影响主流程)。
+ * 按本轮待扫描文本激活世界书条目(关键词触发 + constant 蓝灯),返回去重后的渲染条目数组。
+ * 供滚动会话按条去重使用（已发过且内容未变的条目不重复发）。
  */
-export async function fetchWorldInfo(
+export async function fetchWorldInfoChunks(
   chat: STMessage[],
   targets: number[],
   name1: string,
   name2: string,
-): Promise<string> {
+): Promise<string[]> {
   const scanText = buildScanText(chat, targets, name1, name2);
-  if (!scanText.length) return '';
+  if (!scanText.length) return [];
   // 变量时点代表楼:取本批**最后一个 target 楼**。EJS 里 getvar 据此读该楼的历史变量快照。
   const refFloor = targets.length ? targets[targets.length - 1] : undefined;
   try {
     const check = await getCheckWorldInfo();
-    if (!check) return fetchWorldInfoViaPrompt(scanText, refFloor);
+    if (!check) return fetchWorldInfoViaPromptChunks(scanText, refFloor);
 
     const res = await check(scanText, HUGE_WI_CONTEXT, true);
     const activated = res?.allActivatedEntries;
-    if (!activated) return '';
+    if (!activated) return [];
     // allActivatedEntries 可能是 Set<entry> 或 Map<key,entry>,统一取 values;
     // 再排成 ST 主提示词同款顺序(扫描命中序不含排序,与柏宝书同口径),
     // 然后按共享排除名单过滤(整本/条目名),最后逐条渲染(展宏 + 执行 EJS)。
@@ -197,11 +194,24 @@ export async function fetchWorldInfo(
         .filter(e => e && !isWorldInfoEntryExcluded(e, settings.excludes))
         .map(e => renderWorldInfoContent(typeof e.content === 'string' ? e.content : '', e, refFloor)),
     );
-    return joinWorldInfoChunks(chunks);
+    return dedupeWorldInfoChunks(chunks);
   } catch (e) {
     console.log('[柏宝绘] 世界书激活失败(降级为不带设定):', e);
-    return '';
+    return [];
   }
+}
+
+/**
+ * 按本轮待扫描文本激活世界书条目(关键词触发 + constant 蓝灯),返回拼接后的设定文本。
+ */
+export async function fetchWorldInfo(
+  chat: STMessage[],
+  targets: number[],
+  name1: string,
+  name2: string,
+): Promise<string> {
+  const chunks = await fetchWorldInfoChunks(chat, targets, name1, name2);
+  return chunks.join('\n\n').trim();
 }
 
 /* ============ 角色卡描述 + user 人设(与柏宝书 fetchCharCard / fetchUserPersona 一致) ============ */

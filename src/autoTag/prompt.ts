@@ -14,8 +14,9 @@ import {
   buildWorldInfoSystem,
   fetchCharCard,
   fetchUserPersona,
-  fetchWorldInfo,
+  fetchWorldInfoChunks,
 } from '@/autoTag/context';
+import { filterUnsentWorldInfoChunks } from '@/autoTag/sessionCache';
 import type { BookMemoryContext } from '@/autoTag/bookMemory';
 import { SKILL_MODE_THINKING, type ResolvedSkillsContext } from '@/skills/prompt';
 import { isAiStoryMessage, isStoryMessage, type STContext } from '@/st/context';
@@ -208,6 +209,8 @@ export async function buildAutoTagMessages(
   focusCount = 0,
   /** 当前后端已启用的生图技能上下文（null = 未启用技能，完全沿用原版内置规范）。 */
   skillsContext: ResolvedSkillsContext | null = null,
+  /** 可选回调：回传本轮实际送入提示词的世界书条目数组，供滚动会话记录已发指纹。 */
+  onWorldInfoChunks?: (chunks: string[]) => void,
 ): Promise<ChatMsg[]> {
   const target = context.chat[targetFloor];
   const preparedTarget =
@@ -228,14 +231,16 @@ export async function buildAutoTagMessages(
   // 独立模式才自行装配世界书/角色卡/人设。当前预设模式由酒馆助手走 ST 的完整预设管线,
   // 这里若再装一份会重复,也会把用户已经在预设里调好的破限与设定顺序覆盖掉。
   const scanFloors = recentFloors(context, targetFloor, options.contextMessages);
-  const [worldInfo, charCard, persona] =
+  const [worldInfoChunks, charCard, persona] =
     mode !== 'independent'
-      ? ['', '', '']
+      ? [[], '', '']
       : await Promise.all([
-          fetchWorldInfo(context.chat, scanFloors, context.name1, context.name2),
+          fetchWorldInfoChunks(context.chat, scanFloors, context.name1, context.name2),
           Promise.resolve(fetchCharCard(context)),
           Promise.resolve(fetchUserPersona(context)),
         ]);
+  onWorldInfoChunks?.(worldInfoChunks);
+  const worldInfo = worldInfoChunks.join('\n\n').trim();
 
   // 自然语言模式(profile.nl):ComfyUI 当前工作流或 NAI 渠道开启了「生成自然语言」。
   // 开启后协议变为 tag/nl 两键——自然语言是配合短 tag 用的,不是替代。
@@ -325,8 +330,8 @@ export async function buildAutoTagMessages(
         : `5. size 是画幅方向，只能填 "portrait"（竖构图）或 "landscape"（横构图），判定口径见后端规范；拿不准就填 "portrait"。`;
 
   const libraryReferenceRule = naiCharPromptsOn
-    ? `- If a visible character exists in the fixed appearance library or is created in this changes array, copy the fixed fields into that character own characters[].tag; keep appearance wording verbatim but convert 1girl/1boy to girl/boy. The fandom identity tag (fields.fandom) goes first, verbatim. Do not put them in Base or assign them to another character.${nlOn ? ' Library natural-language notes may inform that character nl.' : ''} Use the library entry name verbatim for characters[].name and for any name inside ${nlOn ? 'tag/nl' : 'tag'} — never transliterate, translate, or vary it.`
-    : '- 画面中的角色只要已在【角色固定外貌库】，或在本次 changes 中建了档，tag 与 nl 就必须照抄库中/刚建档的字段值，用词一字不改，不得自行改写或增删其固定外貌。fandom 字段只作档案记录，ComfyUI 画图时不照抄它，同人身份 tag 按下发的 ComfyUI 规范现场判定并按规范转义括号。\n   - 同一角色的固定外貌在一张图里只写一遍：同一图内再次提到他时用简短指代（the boy、the silver-haired girl）承接，禁止把整串外貌重复第二遍——重复会让模型以为画面里有多个同样的人，把一个人画成互不相连的几块。';
+    ? `- If a visible character exists in the fixed appearance library or is created in this changes array, copy only the fixed fields that are actually visible from the current camera angle into that character own characters[].tag; keep those visible fields verbatim (converting 1girl/1boy to girl/boy). Do NOT force invisible or occluded fields into the tag (for example, omit eye color and frontal features when seen from behind, or occluded body/outfit parts in close-ups) so the image generator does not force the character to turn around. The fandom identity tag (fields.fandom) goes first, verbatim. Do not put them in Base or assign them to another character.${nlOn ? ' Library natural-language notes may inform that character nl.' : ''} Use the library entry name verbatim for characters[].name and for any name inside ${nlOn ? 'tag/nl' : 'tag'} — never transliterate, translate, or vary it.`
+    : '- 画面中的角色只要已在【角色固定外貌库】，或在本次 changes 中建了档，tag 与 nl 就照抄库中/刚建档的字段值（用词一字不改，仅照抄当前镜头实际可见的部位；背对、侧身、特写或被遮挡看不见的字段——如背面镜头里的瞳色或正面衣饰——不要强制写进 tag，避免生图模型强行把角色转回正面）。fandom 字段只作档案记录，ComfyUI 画图时不照抄它，同人身份 tag 按下发的 ComfyUI 规范现场判定并按规范转义括号。\n   - 同一角色的固定外貌在一张图里只写一遍：同一图内再次提到他时用简短指代（the boy、the silver-haired girl）承接，禁止把整串外貌重复第二遍——重复会让模型以为画面里有多个同样的人，把一个人画成互不相连的几块。';
   // 建档 nl 只在协议含 nl 时要求(runner 的验收同一口径,见 autoTagProfile)
   const newCharacterNlRule = !naiCharPromptsOn
     ? ''
@@ -365,8 +370,8 @@ export async function buildAutoTagMessages(
   const perspectiveRule =
     perspective === 'first-person'
       ? naiCharPromptsOn
-        ? '\n9. 默认采用第一人称视角（POV，从玩家主角的双眼向外看）：画面聚焦于眼前可见的角色、表情、动作与环境（适当使用 pov、looking at viewer 等视角标签）；不要把玩家主角本人画成站在镜头里的第三人称人物（除非剧情明确照镜子或远景旁观），直接互动时最多在画面边缘呈现视角手/手臂（如 pov hands）；不可见的玩家本人不建立 characters[] 角色槽，也不计入 Base 人数统计（例如眼前只有 1 名女性角色时 Base 写 1girl 而非 1boy, 1girl）。'
-        : '\n9. 默认采用第一人称视角（POV，从玩家主角的双眼向外看）：画面聚焦于眼前可见的角色、表情、动作与环境（适当使用 pov、looking at viewer 等视角标签）；不要把玩家主角本人画成站在镜头里的第三人称人物（除非剧情明确照镜子或远景旁观），直接互动时最多在画面边缘呈现 pov hands / 手臂，人数标签只计入画面内实际可见的人物。'
+        ? '\n9. 当前画面默认采用第一人称视角（从玩家主角的双眼和所处空间位置向外看）：按剧情中的真实空间方位与朝向自然构图（例如玩家在角色背后就如实看背影，不要为了凑视角硬加正面或对视标签）；画面里看不见的玩家本人不单独入画，不建立 characters[] 角色槽，也不计入 Base 人数统计。具体如何用标签或自然语言表达第一人称视角，交由上方技能规范与画面构图自行决定。'
+        : '\n9. 当前画面默认采用第一人称视角（从玩家主角的双眼和所处空间位置向外看）：按剧情中的真实空间方位与朝向自然构图（例如玩家在角色背后就如实看背影，不要为了凑视角硬加正面或对视标签）；画面里看不见的玩家本人不单独入画，人数统计只计入实际可见的人物。具体如何用标签或自然语言表达第一人称视角，交由上方技能规范与画面构图自行决定。'
       : perspective === 'third-person'
         ? '\n9. 默认采用第三人称旁观视角（cinematic third-person view）：以电影镜头的客观视角表现画面中实际在场并参与互动的角色与环境。'
         : '';
@@ -541,7 +546,8 @@ export async function buildAutoTagIncrementalMessages(
   library?: string | null,
   taskNote?: string,
   loadedRefIds: ReadonlySet<string> = new Set(),
-): Promise<ChatMsg[]> {
+  sentWorldInfoHashes: ReadonlySet<string> = new Set(),
+): Promise<{ messages: ChatMsg[]; nextWorldInfoHashes: Set<string> }> {
   const target = context.chat[targetFloor];
   const preparedTarget =
     preparedTargetOverride ??
@@ -563,7 +569,17 @@ export async function buildAutoTagIncrementalMessages(
     .join('\n\n');
 
   const scanFloors = recentFloors(context, targetFloor, options.contextMessages);
-  const worldInfo = await fetchWorldInfo(context.chat, scanFloors, context.name1, context.name2);
+  const worldInfoChunks = await fetchWorldInfoChunks(
+    context.chat,
+    scanFloors,
+    context.name1,
+    context.name2,
+  );
+  const { unsentChunks, nextHashes } = filterUnsentWorldInfoChunks(
+    worldInfoChunks,
+    sentWorldInfoHashes,
+  );
+  const worldInfoDelta = unsentChunks.join('\n\n').trim();
   const memoryText = memory ? memory.text : '角色参考：柏宝书本次未提供。';
   const libraryBlock =
     library?.trim() ||
@@ -575,10 +591,10 @@ export async function buildAutoTagIncrementalMessages(
       : '';
 
   const messages: ChatMsg[] = [];
-  if (worldInfo) {
-    messages.push({ role: 'system', content: buildWorldInfoSystem(worldInfo) });
+  if (worldInfoDelta) {
+    messages.push({ role: 'system', content: buildWorldInfoSystem(worldInfoDelta) });
   }
   const userContent = `${loadedHint}${memoryText}\n\n${libraryBlock}\n\n${taskBlock}${deltaContext ? `${deltaContext}\n\n` : ''}--- 新目标正文｜${roleLabel(context, targetFloor)} ---\n${preparedTarget.promptText}`;
   messages.push({ role: 'user', content: userContent });
-  return messages;
+  return { messages, nextWorldInfoHashes: nextHashes };
 }

@@ -30,6 +30,7 @@ import {
   clearAutoTagSession,
   commitAutoTagSession,
   estimateMessagesTokens,
+  filterUnsentWorldInfoChunks,
   getReusableAutoTagSession,
   quickFingerprintHash,
   type AutoTagSessionEntry,
@@ -472,6 +473,7 @@ async function runForFloor(floor: number, opts: RunOptions = {}): Promise<void> 
 
     let reusableSession: AutoTagSessionEntry | null = null;
     let sessionLoadedRefs = new Set<string>();
+    let sessionWorldInfoHashes = new Set<string>();
     let messages: ChatMsg[] = [];
     if (canUseSessionCache) {
       const candidate = getReusableAutoTagSession({
@@ -492,16 +494,19 @@ async function runForFloor(floor: number, opts: RunOptions = {}): Promise<void> 
           anchors.text,
           taskNote,
           candidate.loadedRefIds,
+          candidate.sentWorldInfoHashes,
         );
-        const projected = candidate.estimatedTokens + estimateMessagesTokens(incremental);
+        const projected = candidate.estimatedTokens + estimateMessagesTokens(incremental.messages);
         if (projected <= sessionCfg.maxTokens) {
           reusableSession = candidate;
           sessionLoadedRefs = new Set(candidate.loadedRefIds);
-          messages = [...candidate.messages, ...incremental];
+          sessionWorldInfoHashes = incremental.nextWorldInfoHashes;
+          messages = [...candidate.messages, ...incremental.messages];
         }
       }
     }
     if (!messages.length) {
+      let initialWorldInfoChunks: string[] = [];
       messages = await buildAutoTagMessages(
         context,
         floor,
@@ -514,7 +519,14 @@ async function runForFloor(floor: number, opts: RunOptions = {}): Promise<void> 
         tagGenMode,
         focusGroups?.length ?? 0,
         skillsContext,
+        chunks => {
+          initialWorldInfoChunks = chunks;
+        },
       );
+      sessionWorldInfoHashes = filterUnsentWorldInfoChunks(
+        initialWorldInfoChunks,
+        new Set(),
+      ).nextHashes;
     }
     const wiScanPrompts = usePreset
       ? buildPresetWorldInfoScanPrompts(context, floor, promptOptions.contextMessages)
@@ -686,6 +698,7 @@ async function runForFloor(floor: number, opts: RunOptions = {}): Promise<void> 
         prefixFingerprint,
         messages: completedSessionMessages,
         loadedRefIds: completedLoadedRefs,
+        sentWorldInfoHashes: sessionWorldInfoHashes,
         floor,
         turns: reusableSession ? reusableSession.turns + 1 : 1,
         createdAt: reusableSession?.createdAt,

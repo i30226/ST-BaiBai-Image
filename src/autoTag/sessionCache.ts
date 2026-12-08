@@ -10,6 +10,8 @@ export interface AutoTagSessionEntry {
   messages: ChatMsg[];
   /** 本会话中已经提供过的按需技能/参考引用 ID（防跨楼重复读取） */
   loadedRefIds: Set<string>;
+  /** 本会话中已经发送过的世界书条目内容指纹（蓝灯/重复绿灯不重复发，仅发新增或变化条目） */
+  sentWorldInfoHashes: Set<string>;
   /** 最近一次成功落盘的楼层号 */
   lastFloor: number;
   /** 估算累计 Token 数 */
@@ -58,6 +60,23 @@ export function quickFingerprintHash(text: string): string {
   return `${text.length}:${(h >>> 0).toString(36)}`;
 }
 
+export function filterUnsentWorldInfoChunks(
+  chunks: string[],
+  alreadySentHashes: ReadonlySet<string>,
+): { unsentChunks: string[]; nextHashes: Set<string> } {
+  const nextHashes = new Set(alreadySentHashes);
+  const unsentChunks: string[] = [];
+  for (const chunk of chunks) {
+    const trimmed = chunk.trim();
+    if (!trimmed) continue;
+    const hash = quickFingerprintHash(trimmed);
+    if (nextHashes.has(hash)) continue;
+    nextHashes.add(hash);
+    unsentChunks.push(trimmed);
+  }
+  return { unsentChunks, nextHashes };
+}
+
 /**
  * 检查当前聊天是否命中可复用的滚动会话：
  * 满足 ① 同聊天 ② 静态前缀指纹完全一致 ③ 楼层单调递增（排除重 roll/回退）
@@ -100,6 +119,7 @@ export function commitAutoTagSession(params: {
   prefixFingerprint: string;
   messages: ChatMsg[];
   loadedRefIds: Iterable<string>;
+  sentWorldInfoHashes?: Iterable<string>;
   floor: number;
   turns: number;
   createdAt?: number;
@@ -112,6 +132,7 @@ export function commitAutoTagSession(params: {
     prefixFingerprint: params.prefixFingerprint,
     messages: params.messages.map(m => ({ role: m.role, content: m.content })),
     loadedRefIds: new Set(params.loadedRefIds),
+    sentWorldInfoHashes: new Set(params.sentWorldInfoHashes ?? []),
     lastFloor: params.floor,
     estimatedTokens: estimateMessagesTokens(params.messages),
     turns: params.turns,

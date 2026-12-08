@@ -138,11 +138,13 @@ describe('Skills 筛选、分层组装与按需查阅协议', () => {
       // 替代模式：不发原版内置 NAI V5 规范与原版思维链
       expect(joined).not.toContain(DEFAULT_NAI_V5_SPEC.slice(0, 40));
       expect(joined).not.toContain(DEFAULT_NAI_V5_THINKING.slice(0, 40));
-      // 包含用户 Skill、精简协议思维链与默认第一人称视角规则
+      // 包含用户 Skill、精简协议思维链与自然语言第一人称视角规则（不硬塞 looking at viewer，不强制抄不可见字段）
       expect(joined).toContain('优先突出视觉焦点与镜头纵深');
       expect(joined).toContain(SKILL_MODE_THINKING);
-      expect(joined).toContain('默认采用第一人称视角（POV');
-      expect(joined).toContain('不可见的玩家本人不建立 characters[] 角色槽');
+      expect(joined).toContain('当前画面默认采用第一人称视角');
+      expect(joined).toContain('不要为了凑视角硬加正面或对视标签');
+      expect(joined).toContain('Do NOT force invisible or occluded fields into the tag');
+      expect(joined).not.toContain('looking at viewer');
       // 完整保留第 4 层 JSON / 角色库硬协议
       expect(joined).toContain('你是严谨的剧情画面规划与生图提示词编写员');
       expect(joined).toContain('"images"');
