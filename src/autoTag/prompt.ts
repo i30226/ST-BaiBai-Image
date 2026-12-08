@@ -17,6 +17,7 @@ import {
   fetchWorldInfo,
 } from '@/autoTag/context';
 import type { BookMemoryContext } from '@/autoTag/bookMemory';
+import { SKILL_MODE_THINKING, type ResolvedSkillsContext } from '@/skills/prompt';
 import { isAiStoryMessage, isStoryMessage, type STContext } from '@/st/context';
 import type { AutoTagSettings } from '@/state/settings';
 import {
@@ -205,6 +206,8 @@ export async function buildAutoTagMessages(
    * 哪几组、每组要什么写在 taskNote(buildFocusTaskNote)里。
    */
   focusCount = 0,
+  /** 当前后端已启用的生图技能上下文（null = 未启用技能，完全沿用原版内置规范）。 */
+  skillsContext: ResolvedSkillsContext | null = null,
 ): Promise<ChatMsg[]> {
   const target = context.chat[targetFloor];
   const preparedTarget =
@@ -454,11 +457,22 @@ ${comicSizeRule}
   if (persona) messages.push({ role: 'system', content: buildPersonaSystem(persona) });
   if (worldInfo) messages.push({ role: 'system', content: buildWorldInfoSystem(worldInfo) });
   // 后端书写规范(ComfyUI/NAI)压在固定协议之前;无适用规范时不占消息位。
-  if (spec) messages.push({ role: 'system', content: spec });
+  // 当用户启用了命中当前后端的 Skills：
+  // - replace 模式：直接以 Skills 替代内置后端规范，避免两套写词规则打架；
+  // - append 模式：保留内置后端规范并在其后追加 Skills。
+  if (skillsContext?.mode === 'replace') {
+    messages.push({ role: 'system', content: skillsContext.promptText });
+  } else {
+    if (spec) messages.push({ role: 'system', content: spec });
+    if (skillsContext) messages.push({ role: 'system', content: skillsContext.promptText });
+  }
   messages.push({ role: 'system', content: profile.comic ? comicContract : fixedContract });
   // 思维链:压在任务协议之后,要求模型先在 <thinking> 里过检查点再输出 JSON。
   // 解析端(protocol.ts)会先剥掉 think 块再取 JSON,二者配套;按后端取对应的那一份。
-  const thinking = backendThinkingPrompt(options, nlOn, naiCharPromptsOn);
+  // Skills 替代内置规范且开启精简思维链时，改用纯协议核对清单，避免旧规范条款干扰 Skill。
+  const thinking = skillsContext?.simplifyThinking
+    ? SKILL_MODE_THINKING
+    : backendThinkingPrompt(options, nlOn, naiCharPromptsOn);
   if (thinking) messages.push({ role: 'system', content: thinking });
   const libraryBlock = library?.trim() || `【角色固定外貌库】[system-maintained; currently empty]\n（当前为空，没有任何角色已建档。世界书、角色卡、柏宝书和正文只提供建档依据；未列在本区块中的正式角色必须通过 field:"new" 建档。）`;
   const taskBlock = taskNote?.trim() ? `${taskNote.trim()}\n\n` : '';

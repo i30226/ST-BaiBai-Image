@@ -1,3 +1,4 @@
+import { normalizeCustomHeaders } from '@/api/channelPresets';
 import {
   normalizeSimpleConfig,
   simpleDefaults,
@@ -22,6 +23,11 @@ import {
   vibeFingerprint,
   vibeMetaFromData,
 } from '@/backends/vibeStore';
+import {
+  normalizeSkillsSettings,
+  skillsDefaults,
+  type SkillsSettings,
+} from '@/skills/types';
 import { getContext } from '@/st/context';
 import { reactive, watch } from 'vue';
 
@@ -640,6 +646,12 @@ export interface ApiChannel {
    * 等书那边补上同名字段后此风险消失。
    */
   reasoningEffort: string;
+  /**
+   * 自定义 HTTP 请求头（可选，如 x-opencode-session 或中转站自定义头）。
+   * 非空时请求自动切换为 ST `custom` 源并经 `custom_include_headers` 透传；
+   * 为防旧版柏宝书重写共享渠道时抹掉未知字段，插件同时在 `settings.channelCustomHeaders` 备份。
+   */
+  customHeaders?: Record<string, string>;
 }
 
 /**
@@ -1286,6 +1298,10 @@ export interface ImageSettings {
   excludes: ExcludesSettings;
   /** 落盘存储行为(新图格式)。 */
   storage: StoragePrefs;
+  /** 各副 API 渠道自定义请求头备份（key = channelId），防旧版兄弟插件同步共享渠道时抹掉。 */
+  channelCustomHeaders: Record<string, Record<string, string>>;
+  /** 生图技能（Skills）索引与生效策略（大体积正文独立存盘，见 skills/store.ts）。 */
+  skills: SkillsSettings;
 }
 
 // extension_settings 里的命名空间键。
@@ -1645,6 +1661,8 @@ function defaults(): ImageSettings {
     },
     excludes: excludesDefaults(),
     storage: { saveAsJpeg: true },
+    channelCustomHeaders: {},
+    skills: skillsDefaults(),
   };
 }
 
@@ -1652,6 +1670,7 @@ let chanSeq = 0;
 
 /** 补全单个渠道的缺失字段并校验类型(与柏宝书同构,共享存储来回序列化也安全)。 */
 function normalizeChannel(c: Partial<ApiChannel>): ApiChannel {
+  const customHeaders = normalizeCustomHeaders(c.customHeaders);
   return {
     id: typeof c.id === 'string' ? c.id : `ch_${Date.now()}_${++chanSeq}`,
     name: typeof c.name === 'string' ? c.name : '新渠道',
@@ -1670,6 +1689,7 @@ function normalizeChannel(c: Partial<ApiChannel>): ApiChannel {
       : [],
     // 后加字段:老渠道无此键 → 空串(auto,不发参数),行为与加字段前完全一致
     reasoningEffort: typeof c.reasoningEffort === 'string' ? c.reasoningEffort.trim() : '',
+    ...(Object.keys(customHeaders).length ? { customHeaders } : {}),
   };
 }
 
@@ -2604,6 +2624,16 @@ function normalize(raw: unknown): ImageSettings {
   merged.storage = {
     saveAsJpeg: typeof rs.saveAsJpeg === 'boolean' ? rs.saveAsJpeg : d.storage.saveAsJpeg,
   };
+  const rch = (r.channelCustomHeaders ?? {}) as Record<string, unknown>;
+  const channelCustomHeaders: Record<string, Record<string, string>> = {};
+  if (rch && typeof rch === 'object' && !Array.isArray(rch)) {
+    for (const [id, headers] of Object.entries(rch)) {
+      const normalizedHeaders = normalizeCustomHeaders(headers);
+      if (Object.keys(normalizedHeaders).length) channelCustomHeaders[id] = normalizedHeaders;
+    }
+  }
+  merged.channelCustomHeaders = channelCustomHeaders;
+  merged.skills = normalizeSkillsSettings(r.skills);
   return merged;
 }
 
@@ -2634,6 +2664,8 @@ function applyInto(target: ImageSettings, src: ImageSettings): void {
   target.autoTag = src.autoTag;
   target.excludes = src.excludes;
   target.storage = src.storage;
+  target.channelCustomHeaders = src.channelCustomHeaders;
+  target.skills = src.skills;
 }
 
 /* —— 渠道共享存储:与柏宝书等「柏宝」插件共用同一份渠道列表 ——
@@ -2693,19 +2725,31 @@ function writeSharedChannels(dispatch = true): void {
 }
 
 function applySharedChannels(store: SharedChannelsStore): void {
-  const fingerprint = channelFingerprint(store.channels);
+  const restored = store.channels.map(ch => {
+    const ownHeaders = normalizeCustomHeaders(ch.customHeaders);
+    if (Object.keys(ownHeaders).length) {
+      settings.channelCustomHeaders[ch.id] = ownHeaders;
+      return ch;
+    }
+    const backup = normalizeCustomHeaders(settings.channelCustomHeaders[ch.id]);
+    return Object.keys(backup).length ? { ...ch, customHeaders: backup } : ch;
+  });
+  const fingerprint = channelFingerprint(restored);
   sharedChannelsRevision = Math.max(sharedChannelsRevision, store.revision);
   if (fingerprint === sharedChannelsFingerprint) return;
-  settings.channels = store.channels;
+  settings.channels = restored;
   sharedChannelsFingerprint = fingerprint;
 
-  // 被指派的渠道已不在共享列表里 → 清掉指派(回落跟随主 API)与该渠道的预设配置
+  // 被指派的渠道已不在共享列表里 → 清掉指派(回落跟随主 API)与该渠道的预设/请求头备份
   const ids = new Set(settings.channels.map(channel => channel.id));
   if (settings.assignments.tagGen && !ids.has(settings.assignments.tagGen)) {
     settings.assignments.tagGen = '';
   }
   for (const id of Object.keys(settings.apiPresets.channels)) {
     if (!ids.has(id)) delete settings.apiPresets.channels[id];
+  }
+  for (const id of Object.keys(settings.channelCustomHeaders)) {
+    if (!ids.has(id)) delete settings.channelCustomHeaders[id];
   }
 }
 

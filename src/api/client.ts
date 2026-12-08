@@ -1,5 +1,6 @@
 import { getContext } from '@/st/context';
 import { randomUuid } from '@/randomUuid';
+import { normalizeCustomHeaders } from '@/api/channelPresets';
 import type { ApiChannel } from '@/state/settings';
 import {
   beginLlm,
@@ -452,6 +453,15 @@ export async function requestCompletion(
  *
  * (与柏宝书 src/api/client.ts 的同名函数同源,行为保持一致。)
  */
+function buildCustomIncludeHeaders(
+  key: string,
+  customHeaders?: Record<string, string>,
+): Record<string, string> {
+  const normalized = normalizeCustomHeaders(customHeaders);
+  const hasAuth = Object.keys(normalized).some(k => k.toLowerCase() === 'authorization');
+  return hasAuth ? normalized : { Authorization: `Bearer ${key || ''}`, ...normalized };
+}
+
 export function buildRequestBody(
   channel: ApiChannel,
   messages: ChatMsg[],
@@ -459,6 +469,8 @@ export function buildRequestBody(
   stream: boolean,
 ): Record<string, unknown> {
   const effort = channel.reasoningEffort?.trim() ?? '';
+  const customHeaders = normalizeCustomHeaders(channel.customHeaders);
+  const hasHeaders = Object.keys(customHeaders).length > 0;
   const common = {
     model: channel.model,
     messages,
@@ -472,20 +484,23 @@ export function buildRequestBody(
     frequency_penalty: 0,
   };
 
-  const body: Record<string, unknown> = effort
-    ? {
-        chat_completion_source: 'custom',
-        custom_url: reverseProxy,
-        custom_include_headers: JSON.stringify({ Authorization: `Bearer ${channel.key || ''}` }),
-        custom_include_body: JSON.stringify({ reasoning_effort: effort }),
-        ...common,
-      }
-    : {
-        chat_completion_source: 'openai',
-        reverse_proxy: reverseProxy,
-        proxy_password: channel.key || '',
-        ...common,
-      };
+  const body: Record<string, unknown> =
+    effort || hasHeaders
+      ? {
+          chat_completion_source: 'custom',
+          custom_url: reverseProxy,
+          custom_include_headers: JSON.stringify(
+            buildCustomIncludeHeaders(channel.key || '', customHeaders),
+          ),
+          ...(effort ? { custom_include_body: JSON.stringify({ reasoning_effort: effort }) } : {}),
+          ...common,
+        }
+      : {
+          chat_completion_source: 'openai',
+          reverse_proxy: reverseProxy,
+          proxy_password: channel.key || '',
+          ...common,
+        };
 
   // 排除参数:把用户指定的字段从 body 删掉,规避不接受这些参数的兼容端点报错。
   for (const p of channel.excludeParams ?? []) {
@@ -1012,9 +1027,11 @@ export async function requestViaPreset(
     // - 渠道思考强度为 auto(空串) → 自动沿用所选 ST 预设里的 reasoning_effort(预设也是 auto 则不发)。
     const effectiveEffort =
       channel.reasoningEffort?.trim() || readPresetReasoningEffort(helper, selectedPreset, context);
+    const customHeaders = normalizeCustomHeaders(channel.customHeaders);
+    const hasHeaders = Object.keys(customHeaders).length > 0;
     customApi.apiurl = normalizeUrl(channel.url);
     customApi.key = channel.key || '';
-    customApi.source = effectiveEffort && !excludes.has('reasoning_effort') ? 'custom' : 'openai';
+    customApi.source = (effectiveEffort && !excludes.has('reasoning_effort')) || hasHeaders ? 'custom' : 'openai';
     if (!excludes.has('model')) customApi.model = channel.model;
     if (!excludes.has('temperature')) customApi.temperature = channel.temperature ?? 1;
     // TH 从预设构造请求;排除标准参数必须显式 unset,只省略会继续沿用预设里的值。
@@ -1022,6 +1039,9 @@ export async function requestViaPreset(
       if (excludes.has(key)) customApi[key] = 'unset';
     }
     if (customApi.source === 'custom') {
+      if (hasHeaders) {
+        customApi.custom_include_headers = customHeaders;
+      }
       if (effectiveEffort && !excludes.has('reasoning_effort')) {
         customApi.custom_include_body = { reasoning_effort: effectiveEffort };
       }
@@ -1549,17 +1569,27 @@ const STATUS_URL = '/api/backends/chat-completions/status';
  * 只需 url + key,不需要先填 model。
  */
 export async function fetchModels(
-  channel: Pick<ApiChannel, 'url' | 'key'> & Partial<Pick<ApiChannel, 'timeoutSec'>>,
+  channel: Pick<ApiChannel, 'url' | 'key'> & Partial<Pick<ApiChannel, 'timeoutSec' | 'customHeaders'>>,
 ): Promise<string[]> {
   const ctx = getContext();
   if (!ctx) throw new ApiError('SillyTavern 上下文不可用');
   if (!channel.url) throw new ApiError('请先填写 API 地址');
 
-  const body = {
-    chat_completion_source: 'openai',
-    reverse_proxy: normalizeUrl(channel.url),
-    proxy_password: channel.key || '',
-  };
+  const customHeaders = normalizeCustomHeaders(channel.customHeaders);
+  const normalizedUrl = normalizeUrl(channel.url);
+  const body = Object.keys(customHeaders).length
+    ? {
+        chat_completion_source: 'custom',
+        custom_url: normalizedUrl,
+        custom_include_headers: JSON.stringify(
+          buildCustomIncludeHeaders(channel.key || '', customHeaders),
+        ),
+      }
+    : {
+        chat_completion_source: 'openai',
+        reverse_proxy: normalizedUrl,
+        proxy_password: channel.key || '',
+      };
 
   const timeoutSec = validTimeoutSec(channel.timeoutSec);
   return withTimeout(timeoutSec, undefined, '拉取模型', async signal => {

@@ -1,4 +1,4 @@
-import { requestCompletion, requestViaMainApi, requestViaPreset } from '@/api/client';
+import { requestCompletion, requestViaMainApi, requestViaPreset, type ChatMsg } from '@/api/client';
 import { readBookMemory } from '@/autoTag/bookMemory';
 import {
   applyPositionedCharRefs,
@@ -22,6 +22,12 @@ import { beginGeneration, clearGeneration, consumeGeneration } from '@/autoTag/g
 import { autoTagProfile, buildAutoTagMessages, buildPresetWorldInfoScanPrompts } from '@/autoTag/prompt';
 import { rebaseImagePositions, type RebaseReport } from '@/autoTag/rebase';
 import { buildSlotTaskNote } from '@/autoTag/slotPlan';
+import {
+  buildSkillRefFollowupMessages,
+  parseSkillRefRequest,
+  resolveActiveSkillContext,
+  type ParsedSkillRefRequest,
+} from '@/skills/prompt';
 import {
   BBI_CHAR_EXTRA_KEY,
   CHAR_TAG_FIELDS,
@@ -415,6 +421,8 @@ async function runForFloor(floor: number, opts: RunOptions = {}): Promise<void> 
     const tagGenMode = selection.mode;
     const usePreset = tagGenMode !== 'independent';
     const presetName = selection.presetName;
+    // 载入当前后端命中的用户生图技能（无启用项时为 null，完全沿用原版内置规范）
+    const skillsContext = await resolveActiveSkillContext(settings.skills, settings.defaultBackend);
     const messages = await buildAutoTagMessages(
       context,
       floor,
@@ -430,11 +438,40 @@ async function runForFloor(floor: number, opts: RunOptions = {}): Promise<void> 
       profile,
       tagGenMode,
       focusGroups?.length ?? 0,
+      skillsContext,
     );
     const wiScanPrompts = usePreset
       ? buildPresetWorldInfoScanPrompts(context, floor, promptOptions.contextMessages)
       : undefined;
     const channel = getTagGenChannel();
+    const sendLlm = async (
+      reqMessages: ChatMsg[],
+      source: string,
+      validate: (raw: string) => void,
+    ): Promise<void> => {
+      if (usePreset) {
+        await requestViaPreset(reqMessages, {
+          signal: controller.signal,
+          source,
+          validate,
+          presetName,
+          channel: channel ?? undefined,
+          worldInfoScanPrompts: wiScanPrompts,
+        });
+      } else if (channel) {
+        await requestCompletion(channel, reqMessages, {
+          signal: controller.signal,
+          source,
+          validate,
+        });
+      } else {
+        await requestViaMainApi(reqMessages, {
+          signal: controller.signal,
+          source,
+          validate,
+        });
+      }
+    };
     // 失败重试:请求异常与「返回无法解析/校验不通过」都视为可重试的异常(后者常见于模型没遵守协议);
     // 中止信号立即收手,不消耗重试。parseImagePlan 对坏输出抛错,「无画面」则是正常返回空数组。
     // 解析/校验放进 validate 回调:不过则请求历史如实记为失败(而非「HTTP 拿到文本」的绿色成功),
@@ -450,8 +487,11 @@ async function runForFloor(floor: number, opts: RunOptions = {}): Promise<void> 
       try {
         // parsed 用对象壳装着:validate 闭包写入,await 之后读取——请求成功 + 验收通过才非空。
         // (直接 let 会被 TS 收窄成 null:闭包内的赋值控制流分析看不见。)
-        const parsed: { plan: ImagePlan | null } = { plan: null };
-        const validate = (raw: string) => {
+        const parsed: { plan: ImagePlan | null; refRequest: ParsedSkillRefRequest | null } = {
+          plan: null,
+          refRequest: null,
+        };
+        const validateFinal = (raw: string) => {
           // 漫画不受张数上下限约束(页数由 AI 按内容定),只要求至少一页。
           // 选段的张数交给 assignFocusImages 按组核对,解析时先不卡(多出的那张可能正是某组要的)
           const candidate = profile.comic
@@ -477,6 +517,16 @@ async function runForFloor(floor: number, opts: RunOptions = {}): Promise<void> 
           }
           parsed.plan = candidate;
         };
+        const validateFirstRound = (raw: string) => {
+          if (skillsContext?.onDemandRefs.length) {
+            const refReq = parseSkillRefRequest(raw, skillsContext.onDemandRefs);
+            if (refReq) {
+              parsed.refRequest = refReq;
+              return;
+            }
+          }
+          validateFinal(raw);
+        };
         // 有重试时给 source 带上第几次,历史里两条记录一眼看出是重试关系
         const source = slot
           ? `重写提示词(第 ${floor} 楼 · 第 ${slot.seq + 1} 张${retries > 0 ? ` · 第 ${attempt + 1} 次` : ''})`
@@ -485,31 +535,23 @@ async function runForFloor(floor: number, opts: RunOptions = {}): Promise<void> 
           : retries > 0
             ? `自动 tag(第 ${floor} 楼 · 第 ${attempt + 1} 次)`
             : `自动 tag(第 ${floor} 楼)`;
-        if (usePreset) {
-          await requestViaPreset(messages, {
-            signal: controller.signal,
-            source,
-            validate,
-            presetName,
-            channel: channel ?? undefined,
-            worldInfoScanPrompts: wiScanPrompts,
-          });
-        } else if (channel) {
-          await requestCompletion(channel, messages, {
-            signal: controller.signal,
-            source,
-            validate,
-          });
-        } else {
-          await requestViaMainApi(messages, {
-            signal: controller.signal,
-            source,
-            validate,
-          });
-        }
+        await sendLlm(messages, source, validateFirstRound);
         if (controller.signal.aborted) {
           processed.delete(identity);
           return;
+        }
+        // 分层按需查阅：若首轮模型请求了未展开的参考文件，本地补齐正文后执行第二轮（上限 1 轮）
+        if (!parsed.plan && parsed.refRequest) {
+          const followupMessages = buildSkillRefFollowupMessages(
+            messages,
+            parsed.refRequest.refs,
+            profile.comic,
+          );
+          await sendLlm(followupMessages, `${source} · 技能参考`, validateFinal);
+          if (controller.signal.aborted) {
+            processed.delete(identity);
+            return;
+          }
         }
         plan = parsed.plan;
       } catch (error) {

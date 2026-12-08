@@ -4,6 +4,7 @@ import Characters from './characters/index.vue';
 import Gallery from './gallery/index.vue';
 import History from './history/index.vue';
 import Settings from './settings/index.vue';
+import Skills from './skills/index.vue';
 
 export interface PageDef {
   /** 唯一 id,存进 ui.activePage / localStorage;同时作为 Icon 的 name */
@@ -19,6 +20,7 @@ export interface PageDef {
  */
 export const PAGES: PageDef[] = [
   { id: 'backend', label: '渠道', component: Backend },
+  { id: 'skills', label: '技能', component: Skills },
   { id: 'characters', label: '角色管理', component: Characters },
   { id: 'gallery', label: '图库', component: Gallery },
   { id: 'history', label: '请求历史', component: History },

@@ -7,6 +7,11 @@ import Icon from '@/components/Icon.vue';
 import ModalMask from '@/components/ModalMask.vue';
 import { fetchModels, listStPresetNames, testChannel } from '@/api/client';
 import {
+  API_CHANNEL_PRESETS,
+  applyChannelPreset,
+  normalizeCustomHeaders,
+} from '@/api/channelPresets';
+import {
   BACKENDS,
   DEFAULT_JAILBREAK_PROMPT,
   DEFAULT_NAI_V5_SPEC,
@@ -22,6 +27,7 @@ import {
   type TagGenMode,
 } from '@/state/settings';
 import { getContext } from '@/st/context';
+import { activeSkillsForBackend } from '@/skills/prompt';
 import { resolveTagGenSelection } from '@/autoTag/presetMode';
 import {
   ORB_SHAPES,
@@ -227,6 +233,13 @@ const TAG_PROMPT_METAS: TagPromptMeta[] = [
   // ComfyUI 的规范与思维链已移到渠道页「ComfyUI → 提示词库」(按方案引用、可多套),不在此列
 ];
 
+const activeBackendSkills = computed(() =>
+  activeSkillsForBackend(settings.skills, settings.defaultBackend),
+);
+function goSkillsPage() {
+  ui.activePage = 'skills';
+}
+
 // 正在编辑的提示词;draft 是草稿,点「完成」才写回 settings(取消则丢弃)。
 const editingTagPrompt = ref<TagPromptMeta | null>(null);
 const tagPromptDraft = ref('');
@@ -276,10 +289,53 @@ const excludeParamsText = computed<string>({
   },
 });
 
+// 自定义 HTTP 请求头（键值对编辑行，仅在弹窗打开期间维护，测试/拉取/完成时写回 draft）
+const editingHeaderRows = ref<Array<{ key: string; value: string }>>([]);
+
+function syncHeaderRowsFromChannel(ch: ApiChannel | null) {
+  const headers = normalizeCustomHeaders(ch?.customHeaders);
+  editingHeaderRows.value = Object.entries(headers).map(([key, value]) => ({ key, value }));
+}
+
+function collectCustomHeadersFromRows(): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const row of editingHeaderRows.value) {
+    const k = row.key.trim();
+    const v = row.value.trim();
+    if (k && v) out[k] = v;
+  }
+  return out;
+}
+
+function applyHeaderRowsToDraft(ch: ApiChannel | null) {
+  if (!ch) return;
+  const headers = collectCustomHeadersFromRows();
+  if (Object.keys(headers).length) ch.customHeaders = headers;
+  else delete ch.customHeaders;
+}
+
+function addHeaderRow() {
+  editingHeaderRows.value.push({ key: '', value: '' });
+}
+
+function removeHeaderRow(index: number) {
+  editingHeaderRows.value.splice(index, 1);
+}
+
+function applyPresetToEditingChannel(presetId: string) {
+  if (!editingChannel.value) return;
+  applyHeaderRowsToDraft(editingChannel.value);
+  editingChannel.value = applyChannelPreset(editingChannel.value, presetId);
+  syncHeaderRowsFromChannel(editingChannel.value);
+  const preset = API_CHANNEL_PRESETS.find(p => p.id === presetId);
+  if (preset) toastr.info(`已应用「${preset.label}」预设，填好 API Key 后可拉取模型`, '柏宝绘');
+}
+
 function addChannel() {
   showKey.value = false;
   editingId.value = null; // null = 新建,完成时 push
   editingChannel.value = newChannel(); // 草稿,尚未进 settings
+  syncHeaderRowsFromChannel(editingChannel.value);
   editingTagGenMode.value = 'independent';
   editingTagGenPreset.value = '';
 }
@@ -289,6 +345,10 @@ function openChannel(id: string) {
   showKey.value = false;
   editingId.value = id;
   editingChannel.value = cloneChannel(src); // 编辑草稿副本,不动真身
+  if (!editingChannel.value.customHeaders && settings.channelCustomHeaders[id]) {
+    editingChannel.value.customHeaders = { ...settings.channelCustomHeaders[id] };
+  }
+  syncHeaderRowsFromChannel(editingChannel.value);
   refreshStPresetNames();
   const prefs = settings.apiPresets.channels[id];
   editingTagGenMode.value = prefs?.mode ?? 'independent';
@@ -299,11 +359,13 @@ function closeChannel() {
   showKey.value = false;
   editingId.value = null;
   editingChannel.value = null;
+  editingHeaderRows.value = [];
 }
 /** 完成:把草稿写回 settings —— 新建则 push,编辑则按 id 覆盖。此时才触发存盘。 */
 function confirmChannel() {
   const draft = editingChannel.value;
   if (draft) {
+    applyHeaderRowsToDraft(draft);
     draft.timeoutSec =
       Number.isFinite(draft.timeoutSec) && draft.timeoutSec > 0
         ? Math.floor(draft.timeoutSec)
@@ -315,6 +377,11 @@ function confirmChannel() {
       else list.push(draft); // 编辑期间原渠道被删等异常 → 兜底为新增
     } else {
       list.push(draft);
+    }
+    if (draft.customHeaders && Object.keys(draft.customHeaders).length) {
+      settings.channelCustomHeaders[draft.id] = { ...draft.customHeaders };
+    } else {
+      delete settings.channelCustomHeaders[draft.id];
     }
     if (editingTagGenMode.value === 'independent') {
       delete settings.apiPresets.channels[draft.id];
@@ -328,6 +395,7 @@ function confirmChannel() {
   showKey.value = false;
   editingId.value = null;
   editingChannel.value = null;
+  editingHeaderRows.value = [];
 }
 // 删除渠道前的二次确认:点删除先开确认弹窗,确认后才真正删。
 const confirmDeleteOpen = ref(false);
@@ -340,18 +408,21 @@ function confirmRemoveChannel() {
   if (editingId.value) removeChannel(editingId.value);
   editingId.value = null;
   editingChannel.value = null;
+  editingHeaderRows.value = [];
 }
 function removeChannel(id: string) {
   const list = settings.channels;
   const idx = list.findIndex(c => c.id === id);
   if (idx >= 0) list.splice(idx, 1);
   delete settings.apiPresets.channels[id];
+  delete settings.channelCustomHeaders[id];
   // 清理指派:生成 tag 若指派了该渠道则清空(回落跟随主 API)
   if (settings.assignments.tagGen === id) settings.assignments.tagGen = '';
 }
 
 const testing = ref<Record<string, string>>({});
 async function doTest(ch: ApiChannel) {
+  applyHeaderRowsToDraft(ch);
   testing.value[ch.id] = '测试中…';
   const r = await testChannel(ch);
   testing.value[ch.id] = r.message;
@@ -361,6 +432,7 @@ async function doTest(ch: ApiChannel) {
 const models = ref<Record<string, string[]>>({});
 const loadingModels = ref<Record<string, boolean>>({});
 async function pullModels(ch: ApiChannel) {
+  applyHeaderRowsToDraft(ch);
   loadingModels.value[ch.id] = true;
   testing.value[ch.id] = '';
   try {
@@ -933,6 +1005,16 @@ async function confirmUpdate() {
 
       <!-- 自定义提示词(与柏宝书同款入口,独立成区) -->
       <Collapsible title="自定义提示词" :open="false">
+        <div v-if="activeBackendSkills.length" class="bbi-skill-override-note">
+          <span>
+            当前已启用 {{ activeBackendSkills.length }} 条技能（{{
+              settings.skills.mode === 'replace' ? '正替代内置生图规范' : '正追加在内置规范之后'
+            }}）。
+          </span>
+          <button class="bbi-btn bbi-btn-mini" type="button" @click="goSkillsPage">
+            <Icon name="skills" /> 管理技能
+          </button>
+        </div>
         <ul class="bbi-prompt-list">
           <li v-for="m in TAG_PROMPT_METAS" :key="m.key" class="bbi-prompt-item">
             <button class="bbi-prompt-open" type="button" @click="openTagPrompt(m)">
@@ -1033,6 +1115,22 @@ async function confirmUpdate() {
           <span class="bbi-modal-title">编辑渠道</span>
           <button class="bbi-icon-mini" type="button" title="关闭" @click="closeChannel"><Icon name="close" /></button>
         </header>
+
+        <div class="bbi-channel-presets">
+          <span class="bbi-modal-label">快速预设</span>
+          <div class="bbi-preset-chips">
+            <button
+              v-for="preset in API_CHANNEL_PRESETS"
+              :key="preset.id"
+              class="bbi-btn bbi-preset-chip"
+              type="button"
+              :title="preset.description"
+              @click="applyPresetToEditingChannel(preset.id)"
+            >
+              <Icon name="bolt" /> {{ preset.label }}
+            </button>
+          </div>
+        </div>
 
         <label class="bbi-modal-field">
           <span class="bbi-modal-label">渠道名</span>
@@ -1169,6 +1267,42 @@ async function confirmUpdate() {
           />
           <span class="bbi-field-hint">这些参数会在发请求前从请求体里删除,用于规避不接受该参数的兼容端点报错。逗号分隔,留空则不排除。</span>
         </label>
+
+        <div class="bbi-modal-field">
+          <div class="bbi-headers-head">
+            <span class="bbi-modal-label">自定义请求头</span>
+            <button class="bbi-btn bbi-btn-mini" type="button" @click="addHeaderRow">
+              <Icon name="plus" /> 添加请求头
+            </button>
+          </div>
+          <div v-if="editingHeaderRows.length" class="bbi-headers-list">
+            <div v-for="(row, idx) in editingHeaderRows" :key="idx" class="bbi-header-row">
+              <input
+                v-model="row.key"
+                class="bbi-input bbi-header-key"
+                type="text"
+                placeholder="请求头名,如 x-opencode-session"
+              />
+              <input
+                v-model="row.value"
+                class="bbi-input bbi-header-val"
+                type="text"
+                placeholder="请求头值"
+              />
+              <button
+                class="bbi-icon-mini"
+                type="button"
+                title="删除该请求头"
+                @click="removeHeaderRow(idx)"
+              >
+                <Icon name="trash" />
+              </button>
+            </div>
+          </div>
+          <span class="bbi-field-hint">
+            配置后将通过 SillyTavern custom 源的 custom_include_headers 透传（适用于 OpenCode Go 会话头或各类中转站自定义头）。
+          </span>
+        </div>
         <p v-if="testing[editingChannel.id]" class="bbi-channel-test">{{ testing[editingChannel.id] }}</p>
 
         <footer class="bbi-modal-foot">
@@ -1781,8 +1915,63 @@ async function confirmUpdate() {
   color: var(--bbi-ink-muted);
 }
 
+.bbi-skill-override-note {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 8px 10px;
+  margin-bottom: 8px;
+  border: 1px solid var(--bbi-accent);
+  border-radius: var(--bbi-radius-sm);
+  background: var(--bbi-bg);
+  font-size: 12px;
+  color: var(--bbi-ink);
+}
+.bbi-channel-presets {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.bbi-preset-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.bbi-preset-chip {
+  padding: 4px 10px;
+  font-size: 12px;
+}
+.bbi-headers-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.bbi-btn-mini {
+  padding: 4px 9px;
+  font-size: 12px;
+}
+.bbi-headers-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.bbi-header-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.3fr) auto;
+  gap: 6px;
+  align-items: center;
+}
+
 /* ============ 移动端:折叠区内部正文整体收一号,与窄屏标题节奏统一 ============ */
 @media (max-width: 640px) {
+  .bbi-header-row {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto;
+  }
   .bbi-auto-grid {
     grid-template-columns: 1fr;
   }
