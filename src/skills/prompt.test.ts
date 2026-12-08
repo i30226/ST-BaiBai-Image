@@ -122,7 +122,7 @@ describe('Skills 筛选、分层组装与按需查阅协议', () => {
       const messages = await buildAutoTagMessages(
         fakeContext,
         0,
-        settings.autoTag,
+        { ...settings.autoTag, fastMode: false, perspective: 'first-person' },
         null,
         undefined,
         null,
@@ -138,13 +138,33 @@ describe('Skills 筛选、分层组装与按需查阅协议', () => {
       // 替代模式：不发原版内置 NAI V5 规范与原版思维链
       expect(joined).not.toContain(DEFAULT_NAI_V5_SPEC.slice(0, 40));
       expect(joined).not.toContain(DEFAULT_NAI_V5_THINKING.slice(0, 40));
-      // 包含用户 Skill 与精简协议思维链
+      // 包含用户 Skill、精简协议思维链与默认第一人称视角规则
       expect(joined).toContain('优先突出视觉焦点与镜头纵深');
       expect(joined).toContain(SKILL_MODE_THINKING);
+      expect(joined).toContain('默认采用第一人称视角（POV');
+      expect(joined).toContain('不可见的玩家本人不建立 characters[] 角色槽');
       // 完整保留第 4 层 JSON / 角色库硬协议
       expect(joined).toContain('你是严谨的剧情画面规划与生图提示词编写员');
       expect(joined).toContain('"images"');
       expect(joined).toContain('"changes"');
+
+      // 极速模式：跳过 <thinking> 块且不再发送思考清单，大幅缩短写词耗时
+      const fastMsgs = await buildAutoTagMessages(
+        fakeContext,
+        0,
+        { ...settings.autoTag, fastMode: true, perspective: 'first-person' },
+        null,
+        undefined,
+        null,
+        undefined,
+        profile,
+        'independent',
+        0,
+        skillsCtx,
+      );
+      const fastJoined = fastMsgs.filter(m => m.role === 'system').map(m => m.content).join('\n\n');
+      expect(fastJoined).toContain('不要输出 <thinking> 块');
+      expect(fastJoined).not.toContain(SKILL_MODE_THINKING);
 
       // append 模式：同时保留内置规范与用户 Skill
       const appendCtx = await resolveActiveSkillContext(
@@ -155,7 +175,7 @@ describe('Skills 筛选、分层组装与按需查阅协议', () => {
       const appendMsgs = await buildAutoTagMessages(
         fakeContext,
         0,
-        settings.autoTag,
+        { ...settings.autoTag, fastMode: false },
         null,
         undefined,
         null,
@@ -171,5 +191,34 @@ describe('Skills 筛选、分层组装与按需查阅协议', () => {
     } finally {
       settings.defaultBackend = prevBackend;
     }
+  });
+
+  it('lazyEntry 模式仅向首轮暴露技能名称与简介，且重复请求已加载参考时不再重复灌入正文', async () => {
+    const cfg: SkillsSettings = {
+      mode: 'replace',
+      simplifyThinkingOnReplace: true,
+      items: [makeSkill({ lazyEntry: true })],
+    };
+    const ctx = await resolveActiveSkillContext(cfg, 'nai', async s => packageMap[s.id]);
+    expect(ctx).not.toBeNull();
+    // 主文件正文不直接展开，仅以简介形式进入按需目录
+    expect(ctx!.promptText).not.toContain('优先突出视觉焦点与镜头纵深');
+    expect(ctx!.promptText).toContain('sk_1/SKILL.md');
+    expect(ctx!.promptText).toContain('高质量构图与写词');
+
+    const req = parseSkillRefRequest('{"need_skill_refs": ["NAI 大师技能"]}', ctx!.onDemandRefs);
+    expect(req?.refs[0]?.refId).toBe('sk_1/SKILL.md');
+
+    // 若该引用已在滚动会话里加载过，follow-up 只给简短提示而不重复灌入正文
+    const dedupFollowup = buildSkillRefFollowupMessages(
+      [{ role: 'user', content: 'story' }],
+      req!.refs,
+      false,
+      { alreadyLoadedRefIds: new Set(['sk_1/SKILL.md']), fastMode: true },
+    );
+    const sys = dedupFollowup.find(m => m.role === 'system')?.content ?? '';
+    expect(sys).toContain('此前已提供在上方会话历史中');
+    expect(sys).not.toContain('优先突出视觉焦点与镜头纵深');
+    expect(dedupFollowup[dedupFollowup.length - 1]?.content).toContain('不要输出 <thinking> 块');
   });
 });

@@ -26,6 +26,12 @@ export interface SkillEntry {
   pinnedFiles: string[];
   /** 是否允许 AI 按需查阅未勾选的参考文件（纯文本两段式协议，单次生成最多追问 1 轮） */
   allowOnDemandRefs: boolean;
+  /**
+   * 主文件（SKILL.md）是否也改为按需加载：
+   * - false（默认）：启用即直接注入 SKILL.md，仅 references/ 按需加载
+   * - true：首轮仅把名称与简介放进按需目录，AI 判定适用该技能时再读取 SKILL.md（配合滚动会话缓存可跨楼复用）
+   */
+  lazyEntry?: boolean;
   /** 文件清单元数据（不含大体积正文） */
   files: SkillFileMeta[];
   /** 独立正文 JSON 文件存储路径（ST 文件路径或 `idb:` 本地回退路径） */
@@ -171,6 +177,7 @@ export function normalizeSkillEntry(raw: unknown): SkillEntry | null {
     backend,
     pinnedFiles: [...new Set(pinnedFiles)],
     allowOnDemandRefs: typeof o.allowOnDemandRefs === 'boolean' ? o.allowOnDemandRefs : false,
+    lazyEntry: typeof o.lazyEntry === 'boolean' ? o.lazyEntry : false,
     files,
     dataPath: typeof o.dataPath === 'string' ? o.dataPath : '',
     updatedAt:

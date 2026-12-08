@@ -91,6 +91,7 @@ function unpinnedRefCount(skill: SkillEntry): number {
 }
 
 function injectedTokensOf(skill: SkillEntry): number {
+  if (skill.lazyEntry) return 0;
   const pinned = new Set(skill.pinnedFiles);
   let total = 0;
   for (const f of skill.files) {
@@ -266,6 +267,7 @@ interface SkillEditorDraft {
   description: string;
   backend: SkillBackendScope;
   allowOnDemandRefs: boolean;
+  lazyEntry: boolean;
   pinnedFiles: Set<string>;
   files: Record<string, string>;
   dataPath: string;
@@ -321,6 +323,7 @@ async function openEditor(skill: SkillEntry) {
       description: skill.description,
       backend: skill.backend,
       allowOnDemandRefs: skill.allowOnDemandRefs,
+      lazyEntry: Boolean(skill.lazyEntry),
       pinnedFiles: new Set(skill.pinnedFiles),
       files: filesCopy,
       dataPath: skill.dataPath,
@@ -392,6 +395,7 @@ async function saveEditor() {
       target.description = draft.description.trim();
       target.backend = draft.backend;
       target.allowOnDemandRefs = draft.allowOnDemandRefs;
+      target.lazyEntry = draft.lazyEntry;
       target.pinnedFiles = pinnedFiles;
       target.files = filesMeta;
       target.dataPath = savedPath;
@@ -505,6 +509,13 @@ async function saveEditor() {
           <div class="bbi-skill-badges">
             <span class="bbi-badge" :class="`is-${skill.backend}`">{{ backendBadgeLabel(skill.backend) }}</span>
             <span
+              v-if="skill.lazyEntry"
+              class="bbi-badge is-ondemand"
+              title="平时仅向 AI 展示名称与简介，触发时再按需读取 SKILL.md"
+            >
+              主文件按需
+            </span>
+            <span
               v-if="skill.allowOnDemandRefs && unpinnedRefCount(skill) > 0"
               class="bbi-badge is-ondemand"
               title="未勾选的参考文件允许 AI 按需查阅（上限 1 轮）"
@@ -518,11 +529,17 @@ async function saveEditor() {
 
         <div class="bbi-skill-card-foot">
           <span class="bbi-skill-meta">
-            {{ skill.files.length }} 个文件 · 常驻主文件
-            <template v-if="refFilesOf(skill).length">
-              + {{ pinnedRefCount(skill) }}/{{ refFilesOf(skill).length }} 参考
+            {{ skill.files.length }} 个文件 ·
+            <template v-if="skill.lazyEntry">
+              仅简介常驻（触发时读主文件）
             </template>
-            · 约 {{ injectedTokensOf(skill) }} tokens
+            <template v-else>
+              常驻主文件
+              <template v-if="refFilesOf(skill).length">
+                + {{ pinnedRefCount(skill) }}/{{ refFilesOf(skill).length }} 参考
+              </template>
+              · 约 {{ injectedTokensOf(skill) }} tokens
+            </template>
           </span>
           <div class="bbi-skill-card-btns">
             <button
@@ -584,8 +601,13 @@ async function saveEditor() {
         </label>
 
         <label class="bbi-skill-check-row">
+          <input v-model="editorDraft.lazyEntry" type="checkbox" class="bbi-checkbox" />
+          <span>主文件也按需加载（平时仅向 AI 展示名称与简介，触发时再读 SKILL.md，适合挂载多套不同风格技能）</span>
+        </label>
+
+        <label class="bbi-skill-check-row">
           <input v-model="editorDraft.allowOnDemandRefs" type="checkbox" class="bbi-checkbox" />
-          <span>允许 AI 按需查阅未勾选的参考文件（纯文本两段式加载，上限 1 轮，兼容所有副 API 与 ST 预设）</span>
+          <span>允许 AI 按需查阅未勾选的参考文件（开启滚动会话缓存后，读过一次即可跨楼直接复用）</span>
         </label>
 
         <div class="bbi-skill-workbench">

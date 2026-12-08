@@ -17,6 +17,9 @@ export interface OnDemandSkillRef {
   skillId: string;
   skillName: string;
   path: string;
+  /** 可选简介（用于按需加载的主文件 SKILL.md，帮助 AI 决定是否触发该技能） */
+  description?: string;
+  isEntry?: boolean;
   chars: number;
   tokens: number;
   content: string;
@@ -25,9 +28,11 @@ export interface OnDemandSkillRef {
 export interface ResolvedSkillsContext {
   mode: SkillApplyMode;
   simplifyThinking: boolean;
+  /** 技能状态指纹（用于滚动会话缓存失效判定） */
+  fingerprint: string;
   skillNames: string[];
   promptText: string;
-  /** 可按需读取的未勾选参考文件清单（按 refId 索引） */
+  /** 可按需读取的技能主文件（lazyEntry）与未勾选参考文件清单 */
   onDemandRefs: OnDemandSkillRef[];
 }
 
@@ -54,6 +59,22 @@ export function activeSkillsForBackend(
   return (skills.items ?? []).filter(
     item => item.enabled && (item.backend === 'all' || item.backend === backend),
   );
+}
+
+export function skillsFingerprint(skills: SkillsSettings, backend: BackendId): string {
+  const active = activeSkillsForBackend(skills, backend);
+  return JSON.stringify({
+    mode: skills.mode,
+    simplify: skills.simplifyThinkingOnReplace,
+    items: active.map(s => ({
+      id: s.id,
+      updatedAt: s.updatedAt,
+      backend: s.backend,
+      lazyEntry: Boolean(s.lazyEntry),
+      allowOnDemandRefs: s.allowOnDemandRefs,
+      pinnedFiles: [...s.pinnedFiles].sort(),
+    })),
+  });
 }
 
 /**
@@ -90,11 +111,46 @@ export async function resolveActiveSkillContext(
       fileKeys[0];
     const rawEntry = data.files[entryPath] ?? '';
     const entryBody = extractSkillFrontmatter(rawEntry).body || rawEntry.trim();
+    const otherPaths = fileKeys.filter(p => p !== entryPath).sort((a, b) => a.localeCompare(b));
+
+    if (skill.lazyEntry) {
+      // 主文件也按需加载：首轮仅把名称与简介放入按需清单，零正文占槽
+      if (entryBody) {
+        onDemandRefs.push({
+          refId: `${skill.id}/${entryPath}`,
+          skillId: skill.id,
+          skillName: skill.name,
+          path: entryPath,
+          description: skill.description || undefined,
+          isEntry: true,
+          chars: entryBody.length,
+          tokens: estimateTextTokens(entryBody),
+          content: entryBody,
+        });
+      }
+      if (skill.allowOnDemandRefs) {
+        for (const refPath of otherPaths) {
+          const content = data.files[refPath] ?? '';
+          if (content.trim()) {
+            onDemandRefs.push({
+              refId: `${skill.id}/${refPath}`,
+              skillId: skill.id,
+              skillName: skill.name,
+              path: refPath,
+              chars: content.length,
+              tokens: estimateTextTokens(content),
+              content: content.trim(),
+            });
+          }
+        }
+      }
+      skillNames.push(skill.name);
+      continue;
+    }
+
     if (!entryBody && !skill.pinnedFiles.length) continue;
 
     const pinnedSet = new Set(skill.pinnedFiles);
-    const otherPaths = fileKeys.filter(p => p !== entryPath).sort((a, b) => a.localeCompare(b));
-
     const skillLines: string[] = [];
     skillLines.push(`### Skill: ${skill.name}`);
     if (skill.description) skillLines.push(`> ${skill.description}`);
@@ -123,7 +179,7 @@ export async function resolveActiveSkillContext(
     skillNames.push(skill.name);
   }
 
-  if (!sections.length) return null;
+  if (!sections.length && !onDemandRefs.length) return null;
 
   const headerLines =
     skills.mode === 'replace'
@@ -140,15 +196,17 @@ export async function resolveActiveSkillContext(
   const blocks = [headerLines.join('\n'), ...sections];
 
   if (onDemandRefs.length) {
-    const catalogLines = onDemandRefs.map(
-      ref => `- \`${ref.refId}\`（${ref.skillName} · ${ref.path}，约 ${ref.tokens} tokens）`,
-    );
+    const catalogLines = onDemandRefs.map(ref => {
+      const desc = ref.description ? ` — ${ref.description}` : '';
+      const kind = ref.isEntry ? '技能主文件' : ref.path;
+      return `- \`${ref.refId}\`（${ref.skillName} · ${kind}${desc}，约 ${ref.tokens} tokens）`;
+    });
     blocks.push(
       [
-        '【可按需查阅的技能参考文件（On-Demand References）】',
-        '以下参考文件尚未展开。如果本轮剧情确实需要查阅其中某几份参考资料才能写出更准确的提示词，你可以在 `<thinking>...</thinking>` 之后**仅输出**如下 JSON 请求读取（不要同时输出 images 或 pages）：',
+        '【可按需查阅的技能与参考文件（On-Demand Skills & References）】',
+        '以下技能或参考文件尚未展开。如果本轮剧情需要查阅其中某几份资料才能写出更准确的提示词，且它们尚未在上方对话历史中提供过，请**仅输出**如下 JSON 请求读取（不要同时输出 images 或 pages）：',
         '{"need_skill_refs": ["<引用ID>"]}',
-        '插件会立刻把所选文件内容提供给你，随后你再输出最终生图 JSON（最多允许查阅一次）。如果当前已展开的技能内容已足够完成本轮生图，请直接按任务协议输出最终 JSON。',
+        '插件会立刻把所选文件内容追加提供给你（并保存在本会话中供后续楼层直接复用），随后你再输出最终生图 JSON。如果当前上下文里的技能内容已足够完成本轮生图，请直接输出最终 JSON。',
         '',
         '可选引用ID清单：',
         ...catalogLines,
@@ -159,6 +217,7 @@ export async function resolveActiveSkillContext(
   return {
     mode: skills.mode,
     simplifyThinking: skills.mode === 'replace' && skills.simplifyThinkingOnReplace,
+    fingerprint: skillsFingerprint(skills, backend),
     skillNames,
     promptText: blocks.join('\n\n'),
     onDemandRefs,
@@ -206,6 +265,12 @@ export function parseSkillRefRequest(
 
   const byRefId = new Map(availableRefs.map(r => [r.refId, r]));
   const byNamePath = new Map(availableRefs.map(r => [`${r.skillName}/${r.path}`, r]));
+  const bySkillIdEntry = new Map(
+    availableRefs.filter(r => r.isEntry).map(r => [r.skillId, r]),
+  );
+  const bySkillNameEntry = new Map(
+    availableRefs.filter(r => r.isEntry).map(r => [r.skillName, r]),
+  );
   // 仅当短路径在全部可用参考中唯一时允许按短路径匹配，避免跨 Skill 撞名
   const pathCount = new Map<string, number>();
   for (const r of availableRefs) pathCount.set(r.path, (pathCount.get(r.path) ?? 0) + 1);
@@ -219,7 +284,12 @@ export function parseSkillRefRequest(
     if (typeof item !== 'string') continue;
     const key = item.trim();
     if (!key) continue;
-    const hit = byRefId.get(key) ?? byNamePath.get(key) ?? byUniquePath.get(key);
+    const hit =
+      byRefId.get(key) ??
+      byNamePath.get(key) ??
+      bySkillIdEntry.get(key) ??
+      bySkillNameEntry.get(key) ??
+      byUniquePath.get(key);
     if (hit && !seen.has(hit.refId)) {
       seen.add(hit.refId);
       resolved.push(hit);
@@ -230,30 +300,71 @@ export function parseSkillRefRequest(
 }
 
 /**
- * 构造第二轮（补充参考资料后的最终出图轮）消息列表。
- * 使用 system 注入参考正文 + user 催促输出最终 JSON，同时兼容独立模式与 ST 预设模式。
+ * 构造第二轮（补充参考资料后的最终出图轮）尾部追加消息（Append-Only，兼容滚动会话缓存与 ST 预设模式）。
+ */
+export function buildSkillRefDeliveryMessages(
+  refs: OnDemandSkillRef[],
+  isComic: boolean,
+  opts: {
+    alreadyLoadedRefIds?: ReadonlySet<string>;
+    fastMode?: boolean;
+  } = {},
+): ChatMsg[] {
+  const jsonRootKey = isComic ? 'pages' : 'images';
+  const loaded = opts.alreadyLoadedRefIds ?? new Set<string>();
+  const freshRefs = refs.filter(r => !loaded.has(r.refId));
+  const duplicateRefs = refs.filter(r => loaded.has(r.refId));
+
+  const sections: string[] = [];
+  if (freshRefs.length) {
+    sections.push(
+      [
+        '【已按你的请求补充以下技能/参考文件（本会话后续楼层可直接复用）】',
+        ...freshRefs.map(ref => `### Reference: ${ref.skillName} / ${ref.path}\n${ref.content}`),
+      ].join('\n\n'),
+    );
+  }
+  if (duplicateRefs.length) {
+    sections.push(
+      `【提示】以下文件此前已提供在上方会话历史中，请直接引用，无需重复请求：${duplicateRefs.map(r => r.refId).join('、')}`,
+    );
+  }
+
+  const formatHint = opts.fastMode
+    ? `请直接输出唯一一个合法的最终生图 JSON（顶层包含 "${jsonRootKey}" 与 "changes" 键），不要输出 <thinking> 块，不要再次输出 need_skill_refs。`
+    : `请在 <thinking>...</thinking> 后输出唯一一个合法的最终生图 JSON（顶层包含 "${jsonRootKey}" 与 "changes" 键），不要再次输出 need_skill_refs。`;
+
+  return [
+    {
+      role: 'system',
+      content: sections.join('\n\n'),
+    },
+    {
+      role: 'user',
+      content: `你请求的技能/参考文件已全部就绪。本轮请直接基于全部技能、参考资料与目标正文，${formatHint}`,
+    },
+  ];
+}
+
+/**
+ * 构造完整的第二轮消息列表（保留原签名供测试与非会话路径调用）。
  */
 export function buildSkillRefFollowupMessages(
   baseMessages: ChatMsg[],
   refs: OnDemandSkillRef[],
   isComic: boolean,
+  opts: {
+    alreadyLoadedRefIds?: ReadonlySet<string>;
+    fastMode?: boolean;
+    firstRoundAssistantReply?: string;
+  } = {},
 ): ChatMsg[] {
-  const jsonRootKey = isComic ? 'pages' : 'images';
-  const refBlocks = refs.map(
-    ref => `### Reference: ${ref.skillName} / ${ref.path}\n${ref.content}`,
-  );
+  const assistantTurn: ChatMsg[] = opts.firstRoundAssistantReply?.trim()
+    ? [{ role: 'assistant', content: opts.firstRoundAssistantReply.trim() }]
+    : [];
   return [
     ...baseMessages,
-    {
-      role: 'system',
-      content: [
-        '【已按你的请求补充以下技能参考文件】',
-        ...refBlocks,
-      ].join('\n\n'),
-    },
-    {
-      role: 'user',
-      content: `你请求的技能参考文件已全部提供在上方。本轮请直接基于已提供的全部技能、参考资料与目标正文，在 <thinking>...</thinking> 后输出唯一一个合法的最终生图 JSON（顶层包含 "${jsonRootKey}" 与 "changes" 键），不要再次输出 need_skill_refs。`,
-    },
+    ...assistantTurn,
+    ...buildSkillRefDeliveryMessages(refs, isComic, opts),
   ];
 }

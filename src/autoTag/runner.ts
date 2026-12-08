@@ -19,7 +19,21 @@ import {
 } from '@/autoTag/focusPlan';
 import { resolveTagGenSelection } from '@/autoTag/presetMode';
 import { beginGeneration, clearGeneration, consumeGeneration } from '@/autoTag/generationGate';
-import { autoTagProfile, buildAutoTagMessages, buildPresetWorldInfoScanPrompts } from '@/autoTag/prompt';
+import { fetchCharCard, fetchUserPersona } from '@/autoTag/context';
+import {
+  autoTagProfile,
+  buildAutoTagIncrementalMessages,
+  buildAutoTagMessages,
+  buildPresetWorldInfoScanPrompts,
+} from '@/autoTag/prompt';
+import {
+  clearAutoTagSession,
+  commitAutoTagSession,
+  estimateMessagesTokens,
+  getReusableAutoTagSession,
+  quickFingerprintHash,
+  type AutoTagSessionEntry,
+} from '@/autoTag/sessionCache';
 import { rebaseImagePositions, type RebaseReport } from '@/autoTag/rebase';
 import { buildSlotTaskNote } from '@/autoTag/slotPlan';
 import {
@@ -421,29 +435,90 @@ async function runForFloor(floor: number, opts: RunOptions = {}): Promise<void> 
     const tagGenMode = selection.mode;
     const usePreset = tagGenMode !== 'independent';
     const presetName = selection.presetName;
+    const channel = getTagGenChannel();
+    const taskNote = slot
+      ? buildSlotTaskNote(rawSource, slot.seq)
+      : focusGroups
+        ? buildFocusTaskNote(focusGroups, profile.comic)
+        : buildWholeTaskNote(opts.note ?? '', profile.comic);
     // 载入当前后端命中的用户生图技能（无启用项时为 null，完全沿用原版内置规范）
     const skillsContext = await resolveActiveSkillContext(settings.skills, settings.defaultBackend);
-    const messages = await buildAutoTagMessages(
-      context,
-      floor,
-      promptOptions,
-      memory,
-      preparedTarget,
-      anchors.text,
-      slot
-        ? buildSlotTaskNote(rawSource, slot.seq)
-        : focusGroups
-          ? buildFocusTaskNote(focusGroups, profile.comic)
-          : buildWholeTaskNote(opts.note ?? '', profile.comic),
-      profile,
-      tagGenMode,
-      focusGroups?.length ?? 0,
-      skillsContext,
-    );
+
+    // 滚动会话缓存（独立模式 + 常规整楼生成）：
+    // 静态前缀置顶 + 尾部 Append-Only，300k（可调）以内且未超时时复用前序会话与已按需读取的参考文件。
+    const sessionCfg = settings.autoTag.sessionCache ?? {
+      enabled: true,
+      maxTokens: 300_000,
+      ttlHours: 4,
+    };
+    const canUseSessionCache =
+      sessionCfg.enabled && !usePreset && !slot && !focusGroups && !opts.replace;
+    const prefixFingerprint = canUseSessionCache
+      ? JSON.stringify({
+          backend: settings.defaultBackend,
+          profile,
+          skills: skillsContext?.fingerprint ?? 'none',
+          perspective: promptOptions.perspective ?? 'auto',
+          fastMode: Boolean(promptOptions.fastMode),
+          minImages: promptOptions.minImages,
+          maxImages: promptOptions.maxImages,
+          channelId: channel?.id ?? 'main',
+          model: channel?.model ?? '',
+          charCard: quickFingerprintHash(fetchCharCard(context)),
+          persona: quickFingerprintHash(fetchUserPersona(context)),
+          jailbreak: quickFingerprintHash((promptOptions.prompts?.jailbreak ?? '').trim()),
+        })
+      : '';
+
+    let reusableSession: AutoTagSessionEntry | null = null;
+    let sessionLoadedRefs = new Set<string>();
+    let messages: ChatMsg[] = [];
+    if (canUseSessionCache) {
+      const candidate = getReusableAutoTagSession({
+        chatId,
+        prefixFingerprint,
+        floor,
+        maxTokens: sessionCfg.maxTokens,
+        ttlHours: sessionCfg.ttlHours,
+      });
+      if (candidate) {
+        const incremental = await buildAutoTagIncrementalMessages(
+          context,
+          floor,
+          candidate.lastFloor,
+          promptOptions,
+          memory,
+          preparedTarget,
+          anchors.text,
+          taskNote,
+          candidate.loadedRefIds,
+        );
+        const projected = candidate.estimatedTokens + estimateMessagesTokens(incremental);
+        if (projected <= sessionCfg.maxTokens) {
+          reusableSession = candidate;
+          sessionLoadedRefs = new Set(candidate.loadedRefIds);
+          messages = [...candidate.messages, ...incremental];
+        }
+      }
+    }
+    if (!messages.length) {
+      messages = await buildAutoTagMessages(
+        context,
+        floor,
+        promptOptions,
+        memory,
+        preparedTarget,
+        anchors.text,
+        taskNote,
+        profile,
+        tagGenMode,
+        focusGroups?.length ?? 0,
+        skillsContext,
+      );
+    }
     const wiScanPrompts = usePreset
       ? buildPresetWorldInfoScanPrompts(context, floor, promptOptions.contextMessages)
       : undefined;
-    const channel = getTagGenChannel();
     const sendLlm = async (
       reqMessages: ChatMsg[],
       source: string,
@@ -479,6 +554,8 @@ async function runForFloor(floor: number, opts: RunOptions = {}): Promise<void> 
     const retries = Math.max(0, Math.floor(Number(settings.autoTag.retryCount) || 0));
     let plan: ImagePlan | null = null;
     let lastError = '';
+    let completedSessionMessages: ChatMsg[] | null = null;
+    let completedLoadedRefs: Set<string> = new Set(sessionLoadedRefs);
     for (let attempt = 0; attempt <= retries && !plan; attempt++) {
       if (controller.signal.aborted) {
         processed.delete(identity);
@@ -487,9 +564,16 @@ async function runForFloor(floor: number, opts: RunOptions = {}): Promise<void> 
       try {
         // parsed 用对象壳装着:validate 闭包写入,await 之后读取——请求成功 + 验收通过才非空。
         // (直接 let 会被 TS 收窄成 null:闭包内的赋值控制流分析看不见。)
-        const parsed: { plan: ImagePlan | null; refRequest: ParsedSkillRefRequest | null } = {
+        const parsed: {
+          plan: ImagePlan | null;
+          refRequest: ParsedSkillRefRequest | null;
+          rawRound1: string;
+          rawFinal: string;
+        } = {
           plan: null,
           refRequest: null,
+          rawRound1: '',
+          rawFinal: '',
         };
         const validateFinal = (raw: string) => {
           // 漫画不受张数上下限约束(页数由 AI 按内容定),只要求至少一页。
@@ -515,12 +599,14 @@ async function runForFloor(floor: number, opts: RunOptions = {}): Promise<void> 
           ) {
             throw new Error('NAI 4.5/V5 建档必须附带 nl 外貌描述');
           }
+          parsed.rawFinal = raw;
           parsed.plan = candidate;
         };
         const validateFirstRound = (raw: string) => {
           if (skillsContext?.onDemandRefs.length) {
             const refReq = parseSkillRefRequest(raw, skillsContext.onDemandRefs);
             if (refReq) {
+              parsed.rawRound1 = raw;
               parsed.refRequest = refReq;
               return;
             }
@@ -528,13 +614,14 @@ async function runForFloor(floor: number, opts: RunOptions = {}): Promise<void> 
           validateFinal(raw);
         };
         // 有重试时给 source 带上第几次,历史里两条记录一眼看出是重试关系
+        const cacheTag = reusableSession ? ' · 会话复用' : '';
         const source = slot
           ? `重写提示词(第 ${floor} 楼 · 第 ${slot.seq + 1} 张${retries > 0 ? ` · 第 ${attempt + 1} 次` : ''})`
           : focusGroups
             ? `选段 tag(第 ${floor} 楼 · ${focusGroups.length} 组${retries > 0 ? ` · 第 ${attempt + 1} 次` : ''})`
           : retries > 0
-            ? `自动 tag(第 ${floor} 楼 · 第 ${attempt + 1} 次)`
-            : `自动 tag(第 ${floor} 楼)`;
+            ? `自动 tag(第 ${floor} 楼${cacheTag} · 第 ${attempt + 1} 次)`
+            : `自动 tag(第 ${floor} 楼${cacheTag})`;
         await sendLlm(messages, source, validateFirstRound);
         if (controller.signal.aborted) {
           processed.delete(identity);
@@ -546,12 +633,33 @@ async function runForFloor(floor: number, opts: RunOptions = {}): Promise<void> 
             messages,
             parsed.refRequest.refs,
             profile.comic,
+            {
+              alreadyLoadedRefIds: sessionLoadedRefs,
+              fastMode: Boolean(promptOptions.fastMode),
+              firstRoundAssistantReply: parsed.rawRound1,
+            },
           );
           await sendLlm(followupMessages, `${source} · 技能参考`, validateFinal);
           if (controller.signal.aborted) {
             processed.delete(identity);
             return;
           }
+          if (parsed.plan) {
+            completedSessionMessages = [
+              ...followupMessages,
+              { role: 'assistant', content: parsed.rawFinal.trim() },
+            ];
+            completedLoadedRefs = new Set([
+              ...sessionLoadedRefs,
+              ...parsed.refRequest.refs.map(r => r.refId),
+            ]);
+          }
+        } else if (parsed.plan) {
+          completedSessionMessages = [
+            ...messages,
+            { role: 'assistant', content: parsed.rawFinal.trim() },
+          ];
+          completedLoadedRefs = new Set(sessionLoadedRefs);
         }
         plan = parsed.plan;
       } catch (error) {
@@ -571,6 +679,20 @@ async function runForFloor(floor: number, opts: RunOptions = {}): Promise<void> 
         '柏宝绘自动 tag 失败',
       );
       return;
+    }
+    if (canUseSessionCache && completedSessionMessages) {
+      commitAutoTagSession({
+        chatId,
+        prefixFingerprint,
+        messages: completedSessionMessages,
+        loadedRefIds: completedLoadedRefs,
+        floor,
+        turns: reusableSession ? reusableSession.turns + 1 : 1,
+        createdAt: reusableSession?.createdAt,
+      });
+    } else if (opts.replace) {
+      // 手动重跑整楼时清理该聊天旧会话，防止后续楼层沿用旧版构图记忆
+      clearAutoTagSession(chatId);
     }
 
     // 单槽重写不落 changes:首次全量分析已为整楼建过档,这里再应用一次只会产生

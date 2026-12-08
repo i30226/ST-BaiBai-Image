@@ -686,6 +686,17 @@ NVWA 不提供制造化学、生物或核武器所需的信息，也不编写、
 </nvwa_safety_guardrails>
 </nvwa_standalone_core>`;
 
+export type AutoTagPerspective = 'first-person' | 'auto' | 'third-person';
+
+export interface AutoTagSessionCacheSettings {
+  /** 是否开启滚动会话缓存（前缀复用 + 已按需查阅的参考文件留存，适合支持 Prompt Caching 或包月渠道）。 */
+  enabled: boolean;
+  /** 单会话最大累计估算 Token 上限（超出后自动重置新会话，默认 300,000）。 */
+  maxTokens: number;
+  /** 会话空闲过期时长（小时，超时后自动重置，默认 4 小时）。 */
+  ttlHours: number;
+}
+
 export interface AutoTagSettings {
   /** 新 AI 正文落地后自动请求模型。 */
   enabled: boolean;
@@ -699,6 +710,12 @@ export interface AutoTagSettings {
   retryCount: number;
   /** 写入 tag 后是否立即调用出图渠道自动生成图片(默认开;关闭则卡片上手动点「生成」)。 */
   autoGenerate: boolean;
+  /** 默认画面视角偏好：first-person（第一人称 POV，默认）/ auto / third-person。 */
+  perspective?: AutoTagPerspective;
+  /** 极速写词模式：跳过可见 <thinking> 思考块，直接输出最终 JSON，显著缩短写词等待时间。 */
+  fastMode?: boolean;
+  /** 滚动会话缓存配置（独立模式下按聊天复用前缀与已读参考）。 */
+  sessionCache?: AutoTagSessionCacheSettings;
   /** 可编辑提示词集(破限/后端规范/思维链);空串 = 回落内置默认。 */
   prompts: AutoTagPrompts;
 }
@@ -1649,6 +1666,13 @@ function defaults(): ImageSettings {
       maxImages: 2,
       retryCount: 1,
       autoGenerate: true,
+      perspective: 'first-person',
+      fastMode: true,
+      sessionCache: {
+        enabled: true,
+        maxTokens: 300_000,
+        ttlHours: 4,
+      },
       prompts: {
         jailbreak: '',
         naiSpec: '',
@@ -2595,6 +2619,30 @@ function normalize(raw: unknown): ImageSettings {
         : d.autoTag.retryCount,
     autoGenerate:
       typeof rt.autoGenerate === 'boolean' ? rt.autoGenerate : d.autoTag.autoGenerate,
+    perspective:
+      rt.perspective === 'first-person' ||
+      rt.perspective === 'auto' ||
+      rt.perspective === 'third-person'
+        ? rt.perspective
+        : d.autoTag.perspective,
+    fastMode: typeof rt.fastMode === 'boolean' ? rt.fastMode : d.autoTag.fastMode,
+    sessionCache: (() => {
+      const sc = (rt.sessionCache ?? {}) as Partial<AutoTagSessionCacheSettings>;
+      const def = d.autoTag.sessionCache!;
+      const maxTokens =
+        typeof sc.maxTokens === 'number' && Number.isFinite(sc.maxTokens)
+          ? Math.min(500_000, Math.max(16_000, Math.floor(sc.maxTokens)))
+          : def.maxTokens;
+      const ttlHours =
+        typeof sc.ttlHours === 'number' && Number.isFinite(sc.ttlHours)
+          ? Math.min(48, Math.max(0.5, Number(sc.ttlHours.toFixed(1))))
+          : def.ttlHours;
+      return {
+        enabled: typeof sc.enabled === 'boolean' ? sc.enabled : def.enabled,
+        maxTokens,
+        ttlHours,
+      };
+    })(),
     // 可编辑提示词集:逐字段兜底;旧版 jailbreakPrompt 字段迁移进 prompts.jailbreak
     prompts: (() => {
       const rp = (rt.prompts ?? {}) as Partial<AutoTagPrompts>;

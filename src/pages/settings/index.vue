@@ -21,11 +21,16 @@ import {
   sanitizeTagName,
   settings,
   type ApiChannel,
+  type AutoTagPerspective,
   type AutoTagPrompts,
   type BackendId,
   type ImageDisplaySize,
   type TagGenMode,
 } from '@/state/settings';
+import {
+  clearAutoTagSession,
+  getAutoTagSessionStats,
+} from '@/autoTag/sessionCache';
 import { getContext } from '@/st/context';
 import { activeSkillsForBackend } from '@/skills/prompt';
 import { resolveTagGenSelection } from '@/autoTag/presetMode';
@@ -168,6 +173,76 @@ function cloneChannel(ch: ApiChannel): ApiChannel {
 }
 // 密钥默认隐藏;每次打开/关闭弹窗都复位,避免密钥意外保持明文
 const showKey = ref(false);
+
+const PERSPECTIVE_OPTIONS: { value: AutoTagPerspective; label: string }[] = [
+  { value: 'first-person', label: '第一人称视角（POV，默认）' },
+  { value: 'auto', label: 'AI 自由选择' },
+  { value: 'third-person', label: '第三人称旁观' },
+];
+
+const perspectiveSel = computed<string>({
+  get: () => settings.autoTag.perspective ?? 'first-person',
+  set: v => {
+    settings.autoTag.perspective =
+      v === 'auto' || v === 'third-person' ? v : 'first-person';
+  },
+});
+
+const fastModeChecked = computed<boolean>({
+  get: () => Boolean(settings.autoTag.fastMode),
+  set: v => {
+    settings.autoTag.fastMode = v;
+  },
+});
+
+function ensureSessionCacheCfg() {
+  if (!settings.autoTag.sessionCache) {
+    settings.autoTag.sessionCache = { enabled: true, maxTokens: 300_000, ttlHours: 4 };
+  }
+  return settings.autoTag.sessionCache;
+}
+
+const sessionCacheEnabled = computed<boolean>({
+  get: () => ensureSessionCacheCfg().enabled,
+  set: v => {
+    ensureSessionCacheCfg().enabled = v;
+  },
+});
+
+const sessionCacheMaxTokens = computed<number>({
+  get: () => ensureSessionCacheCfg().maxTokens,
+  set: v => {
+    ensureSessionCacheCfg().maxTokens = Number(v) || 300_000;
+  },
+});
+
+const sessionCacheTtlHours = computed<number>({
+  get: () => ensureSessionCacheCfg().ttlHours,
+  set: v => {
+    ensureSessionCacheCfg().ttlHours = Number(v) || 4;
+  },
+});
+
+function normalizeSessionCacheNumbers() {
+  const cfg = ensureSessionCacheCfg();
+  cfg.maxTokens = Math.min(500_000, Math.max(16_000, Math.floor(Number(cfg.maxTokens) || 300_000)));
+  cfg.ttlHours = Math.min(48, Math.max(0.5, Number((Number(cfg.ttlHours) || 4).toFixed(1))));
+}
+
+const currentChatSessionStats = computed(() => {
+  const chatId = getContext()?.getCurrentChatId?.() ?? '';
+  return getAutoTagSessionStats(chatId, ensureSessionCacheCfg().ttlHours);
+});
+
+function formatTokenCount(n: number): string {
+  if (n >= 1000) return `${(n / 1000).toFixed(1)}k`;
+  return String(n);
+}
+
+function resetAutoTagSessionCache() {
+  clearAutoTagSession();
+  toastr.info('已清空自动生图滚动会话缓存，下次生成将重新建立前缀会话', '柏宝绘');
+}
 
 function normalizeAutoTagNumbers(changed?: 'minImages' | 'maxImages' | Event) {
   settings.autoTag.contextMessages = Math.max(1, Math.floor(Number(settings.autoTag.contextMessages) || 1));
@@ -897,6 +972,79 @@ async function confirmUpdate() {
           />
         </label>
         <p class="bbi-field-hint">副 API 请求失败或返回无法解析时自动重试；0 = 不重试，最多 5 次。</p>
+
+        <hr class="bbi-rule" />
+
+        <div class="bbi-select-row">
+          <span class="bbi-field-label">默认画面视角</span>
+          <BbiSelect v-model="perspectiveSel" :options="PERSPECTIVE_OPTIONS" aria-label="默认画面视角" />
+        </div>
+        <p class="bbi-field-hint">
+          第一人称视角（POV）会从玩家双眼向外构图，不把玩家画成第三者入画（NAI 下也不会为看不见的玩家建角色槽）。
+        </p>
+
+        <label class="bbi-switch-row">
+          <span class="bbi-field-label">极速写词模式（跳过思考块）</span>
+          <input v-model="fastModeChecked" type="checkbox" class="bbi-checkbox" />
+        </label>
+        <p class="bbi-field-hint">
+          让模型跳过冗长的 &lt;thinking&gt; 草稿，直接输出最终生图 JSON；配合副渠道将思考强度调成 none / low，可大幅缩短正文结束后的等待时间。
+        </p>
+
+        <hr class="bbi-rule" />
+
+        <label class="bbi-switch-row">
+          <span class="bbi-field-label">滚动会话缓存（前缀复用 + 已读参考留存）</span>
+          <input v-model="sessionCacheEnabled" type="checkbox" class="bbi-checkbox" />
+        </label>
+        <p class="bbi-field-hint">
+          独立模式下按聊天持续追加新楼增量（静态前缀置顶），既能命中服务端 Prompt Cache 提速省费，又能让按需查阅过的技能/参考文件跨楼复用不重读。仅推荐支持前缀缓存或包月/按次渠道（如 OpenCode Go、DeepSeek、Claude、OpenAI）开启。
+        </p>
+
+        <template v-if="sessionCacheEnabled">
+          <label class="bbi-num-row">
+            <span class="bbi-field-label">单会话最大 Token 上限</span>
+            <input
+              v-model.number="sessionCacheMaxTokens"
+              class="bbi-input bbi-num bbi-num-wide"
+              type="number"
+              min="16000"
+              max="500000"
+              step="10000"
+              @change="normalizeSessionCacheNumbers"
+            />
+          </label>
+          <label class="bbi-num-row">
+            <span class="bbi-field-label">会话空闲过期（小时）</span>
+            <input
+              v-model.number="sessionCacheTtlHours"
+              class="bbi-input bbi-num"
+              type="number"
+              min="0.5"
+              max="48"
+              step="0.5"
+              @change="normalizeSessionCacheNumbers"
+            />
+          </label>
+          <div class="bbi-session-bar">
+            <span class="bbi-field-hint bbi-session-status">
+              <template v-if="currentChatSessionStats.active">
+                当前聊天已缓存 {{ currentChatSessionStats.turns }} 轮 · 约
+                {{ formatTokenCount(currentChatSessionStats.estimatedTokens) }} /
+                {{ formatTokenCount(sessionCacheMaxTokens) }} tokens
+                <template v-if="currentChatSessionStats.loadedRefsCount">
+                  · 已留存 {{ currentChatSessionStats.loadedRefsCount }} 份参考
+                </template>
+              </template>
+              <template v-else>
+                当前聊天尚无活跃会话缓存（下一楼将自动建立）
+              </template>
+            </span>
+            <button class="bbi-btn bbi-btn-mini" type="button" @click="resetAutoTagSessionCache">
+              <Icon name="refresh" /> 清空会话缓存
+            </button>
+          </div>
+        </template>
       </Collapsible>
 
       <!-- 排除角色:名单与柏宝书共享(见 state/settings.ts 的共享存储),任一端改动自动同步 -->
@@ -1915,6 +2063,20 @@ async function confirmUpdate() {
   color: var(--bbi-ink-muted);
 }
 
+.bbi-num-wide {
+  width: 112px;
+}
+.bbi-session-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 6px;
+}
+.bbi-session-status {
+  margin: 0;
+}
 .bbi-skill-override-note {
   display: flex;
   align-items: center;
